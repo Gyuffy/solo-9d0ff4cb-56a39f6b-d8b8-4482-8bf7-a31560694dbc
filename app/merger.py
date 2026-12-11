@@ -15,7 +15,6 @@
 
 from __future__ import annotations
 
-import os
 from typing import BinaryIO
 
 from .tiff import (
@@ -123,28 +122,33 @@ def _copy_strip_at(
         remaining -= len(chunk)
 
 
-def _pack_ifd(
-    page: PageInfo,
-    next_ifd: int,
+def pack_ifd(
     *,
+    width: int,
+    length: int,
+    bits_per_sample: int,
+    compression: int,
+    photometric: int,
+    samples_per_pixel: int,
     strip_offset: int,
     strip_count: int,
+    next_ifd: int,
 ) -> bytes:
-    """按统一小端打包输出页的 8 标签 IFD。"""
+    """按统一小端打包输出页的 8 标签 IFD（单条带、单值）。"""
     values = {
-        TAG_IMAGE_WIDTH: page.width,
-        TAG_IMAGE_LENGTH: page.length,
-        TAG_BITS_PER_SAMPLE: page.bits_per_sample,
-        TAG_COMPRESSION: page.compression,
-        TAG_PHOTOMETRIC: page.photometric,
+        TAG_IMAGE_WIDTH: width,
+        TAG_IMAGE_LENGTH: length,
+        TAG_BITS_PER_SAMPLE: bits_per_sample,
+        TAG_COMPRESSION: compression,
+        TAG_PHOTOMETRIC: photometric,
         TAG_STRIP_OFFSETS: strip_offset,
-        TAG_SAMPLES_PER_PIXEL: page.samples_per_pixel,
+        TAG_SAMPLES_PER_PIXEL: samples_per_pixel,
         TAG_STRIP_BYTE_COUNTS: strip_count,
     }
     # tag -> TIFF 字段类型（与源页允许的类型保持一致）
     types = {
-        TAG_IMAGE_WIDTH: 4 if page.width > 0xFFFF else 3,
-        TAG_IMAGE_LENGTH: 4 if page.length > 0xFFFF else 3,
+        TAG_IMAGE_WIDTH: 4 if width > 0xFFFF else 3,
+        TAG_IMAGE_LENGTH: 4 if length > 0xFFFF else 3,
         TAG_BITS_PER_SAMPLE: 3,
         TAG_COMPRESSION: 3,
         TAG_PHOTOMETRIC: 3,
@@ -212,11 +216,16 @@ def write_merged(
     for i, (page, _src_fp, _src_off, src_count, strip_offset) in enumerate(placed):
         next_ifd = ifd_positions[i + 1] if i + 1 < len(placed) else 0
         out_fp.write(
-            _pack_ifd(
-                page,
-                next_ifd,
+            pack_ifd(
+                width=page.width,
+                length=page.length,
+                bits_per_sample=page.bits_per_sample,
+                compression=page.compression,
+                photometric=page.photometric,
+                samples_per_pixel=page.samples_per_pixel,
                 strip_offset=strip_offset,
                 strip_count=src_count,
+                next_ifd=next_ifd,
             )
         )
 

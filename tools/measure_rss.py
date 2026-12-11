@@ -14,6 +14,7 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -33,7 +34,12 @@ def main() -> int:
     ap.add_argument("--port", type=int, default=8020)
     args = ap.parse_args()
 
-    env = dict(os.environ, PORT=str(args.port), HOST="127.0.0.1")
+    env = dict(
+        os.environ,
+        PORT=str(args.port),
+        HOST="127.0.0.1",
+        ARCHIVE_DIR=os.path.join(tempfile.mkdtemp(prefix="rss_merge_"), "archive"),
+    )
     server = subprocess.Popen(
         [sys.executable, "-m", "app.server"],
         cwd=ROOT,

@@ -222,14 +222,153 @@ def generate_bad_cases(out_dir: str) -> None:
         )
 
 
+def generate_archive_cases(out_dir: str) -> None:
+    """生成持久收卷验收样例。
+
+    布局：
+      volume/front.tif    32 张纸正面，每页 1024x1024 8 位灰度未压缩（32 MiB）
+      volume/back.tif     32 张纸背面，同尺寸（32 MiB），纸序固定洗牌
+      volume/manifest.json  两卷逐页纸号与期望成品顺序
+      rescan/batch-XX.tif   8 个单面补扫批，每批 8 页、每页 1 MiB（单批 8 MiB）
+      rescan/manifest.json  各批面别、纸号与所替换/新增的纸面
+      broken/               断尾坏样（截断、头损坏、条带越界、IFD 成环）
+    合计样卷 64 MiB；单面重扫批 8 个 × 8 MiB = 64 MiB，共 64 次 1 MiB 页上传。
+    """
+    vol_dir = os.path.join(out_dir, "volume")
+    os.makedirs(vol_dir, exist_ok=True)
+    manifest = generate_main(vol_dir, 32, packbits=False)
+
+    small_w = small_h = 1024  # 1 MiB/页（8 位灰度）
+    rescan_dir = os.path.join(out_dir, "rescan")
+    os.makedirs(rescan_dir, exist_ok=True)
+    # 8 个单面批，合计 64 页；不同批覆盖不同纸号，其中部分纸面被多次重扫，
+    # 用于验证“同号同面重传只换该面”。
+    batches = []
+    paper_plan = [
+        ("back", list(range(1, 9))),
+        ("back", list(range(9, 17))),
+        ("front", list(range(17, 25))),
+        ("back", list(range(25, 33))),
+        ("front", [2, 4, 6, 8, 10, 12, 14, 16]),
+        ("back", [3, 5, 7, 9, 11, 13, 15, 17]),
+        ("front", [1, 3, 5, 7, 9, 11, 13, 15]),
+        ("back", [2, 4, 6, 8, 10, 12, 14, 16]),
+    ]
+    for i, (side, papers) in enumerate(paper_plan, start=1):
+        path = os.path.join(rescan_dir, f"batch-{i:02d}.tif")
+        pixels = [
+            page_pixels(5000 + p + (100 if side == "back" else 0), is_back=(side == "back"))
+            for p in papers
+        ]
+        # 重扫批按 1024x1024 单页写：精确 1 MiB/页，共 8 MiB/批；
+        # 每批大端，模拟不同扫描仪产出的重扫卷（与样卷小端/大端混用）。
+        build_tiff(path, ">" if i % 2 == 0 else "<", pixels)
+        batches.append(
+            {
+                "file": os.path.basename(path),
+                "side": side,
+                "paper_numbers": papers,
+                "page_bytes": small_w * small_h,
+                "bytes": os.path.getsize(path),
+            }
+        )
+    with open(os.path.join(rescan_dir, "manifest.json"), "w", encoding="utf-8") as fp:
+        json.dump(
+            {
+                "page_size": [small_w, small_h],
+                "page_bytes": small_w * small_h,
+                "batch_count": len(batches),
+                "total_pages": sum(len(b["paper_numbers"]) for b in batches),
+                "total_bytes": sum(b["bytes"] for b in batches),
+                "batches": batches,
+            },
+            fp,
+            ensure_ascii=False,
+            indent=2,
+        )
+
+    # 定版后的补交换面批：只换背面 1..8，内容与前面所有批次不同，
+    # 用于验证“后续补交换面不改旧版”。
+    swap_dir = os.path.join(out_dir, "swap")
+    os.makedirs(swap_dir, exist_ok=True)
+    swap_numbers = list(range(1, 9))
+    build_tiff(
+        os.path.join(swap_dir, "swap-back.tif"),
+        ">",
+        [page_pixels(8000 + p, is_back=True) for p in swap_numbers],
+    )
+    with open(os.path.join(swap_dir, "manifest.json"), "w", encoding="utf-8") as fp:
+        json.dump(
+            {"side": "back", "file": "swap-back.tif", "paper_numbers": swap_numbers},
+            fp,
+            ensure_ascii=False,
+            indent=2,
+        )
+
+    broken_dir = os.path.join(out_dir, "broken")
+    os.makedirs(broken_dir, exist_ok=True)
+    good_pixels = [page_pixels(7000 + i, False) for i in range(2)]
+    good = os.path.join(broken_dir, "good.tif")
+    build_tiff(good, "<", good_pixels)
+
+    truncated = os.path.join(broken_dir, "truncated.tif")
+    with open(good, "rb") as src, open(truncated, "wb") as dst:
+        dst.write(src.read(os.path.getsize(good) // 2))
+
+    bad_magic = os.path.join(broken_dir, "bad_magic.tif")
+    with open(bad_magic, "wb") as fp:
+        # 字节序标记合法，但魔数是 43 而不是 42（BigTIFF/非经典 TIFF）
+        fp.write(b"II\x2b\x00\x08\x00\x00\x00" + b"\x00" * 64)
+
+    oob = os.path.join(broken_dir, "strip_oob.tif")
+    build_tiff(oob, ">", good_pixels)
+    with open(oob, "r+b") as fp:
+        fp.seek(4)
+        first_ifd = int.from_bytes(fp.read(4), "big")
+        fp.seek(first_ifd + 2 + 5 * 12 + 8)
+        fp.write((0xFFFFFFF0).to_bytes(4, "big"))
+
+    cycle = os.path.join(broken_dir, "ifd_cycle.tif")
+    build_tiff(cycle, ">", good_pixels)
+    with open(cycle, "r+b") as fp:
+        fp.seek(4)
+        first_ifd = int.from_bytes(fp.read(4), "big")
+        # 第一个 IFD 的“下一 IFD 偏移”紧跟在 8 个条目之后
+        fp.seek(first_ifd + 2 + 8 * 12)
+        fp.write(first_ifd.to_bytes(4, "big"))
+
+    with open(os.path.join(broken_dir, "manifest.json"), "w", encoding="utf-8") as fp:
+        json.dump(
+            {
+                "good": "good.tif",
+                "cases": {
+                    "truncated": {"file": "truncated.tif", "expect": "截断"},
+                    "bad_magic": {"file": "bad_magic.tif", "expect": "魔数"},
+                    "strip_oob": {"file": "strip_oob.tif", "expect": "条带越界"},
+                    "ifd_cycle": {"file": "ifd_cycle.tif", "expect": "成环"},
+                },
+            },
+            fp,
+            ensure_ascii=False,
+            indent=2,
+        )
+    print(
+        f"已生成收卷样例于 {out_dir}/：样卷 {manifest['strip_payload_bytes']} 字节，"
+        f"{len(batches)} 个单面重扫批共 {sum(len(b['paper_numbers']) for b in batches)} 页"
+    )
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="生成合卷样例 TIFF")
     ap.add_argument("--out", default="samples", help="输出目录")
     ap.add_argument(
         "--mode",
-        choices=("full", "tiny", "bad", "packbits"),
+        choices=("full", "tiny", "bad", "packbits", "archive"),
         default="full",
-        help="full=128MiB 异序样例；tiny=3 页小样；packbits=3 页 PackBits 样例；bad=坏档集合",
+        help=(
+            "full=128MiB 异序样例；tiny=3 页小样；packbits=3 页 PackBits 样例；"
+            "bad=坏档集合；archive=32 纸 64MiB 样卷 + 8 个重扫批 + 断尾坏样"
+        ),
     )
     args = ap.parse_args()
     if args.mode == "full":
@@ -244,6 +383,8 @@ def main() -> None:
     elif args.mode == "packbits":
         manifest = generate_main(args.out, 3, packbits=True)
         print(f"已生成 PackBits 小样于 {args.out}/")
+    elif args.mode == "archive":
+        generate_archive_cases(args.out)
     else:
         generate_bad_cases(args.out)
         print(f"已生成坏档集合于 {args.out}/")

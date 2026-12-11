@@ -6,13 +6,18 @@ services:
     ports:
       - "8000:8000"
     environment:
-      # 两卷 128 MiB 样例加上 multipart 封装仍远低于此限
+      # 两卷 128 MiB 样例加上 multipart 封装仍远低于此限；
+      # 收卷单批上传通常更小，此上限同样覆盖
       MAX_UPLOAD_MIB: "384"
       PORT: "8000"
       DEBUG: "0"
+      # 持久档案目录：收卷批次、条带对象、有效/作废版本都在这里
+      ARCHIVE_DIR: "/data/archive"
+    volumes:
+      - archive-data:/data/archive
     restart: unless-stopped
-    # 应用流式处理，实测 128 MiB 全流程峰值增量约 0.5 MiB；
-    # 给解释器基线留足空间，硬限制仍远低于传统整文件载入方案
+    # 应用全程流式处理，实测 128 MiB 合卷峰值增量约 0.4 MiB，
+    # 收卷/封存/下载/回收全流程约 0.6 MiB；128m 为解释器基线留足空间
     mem_limit: 128m
     mem_reservation: 64m
     tmpfs:
@@ -24,3 +29,6 @@ services:
       timeout: 5s
       start_period: 5s
       retries: 3
+
+volumes:
+  archive-data:

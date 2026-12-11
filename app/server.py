@@ -18,16 +18,20 @@ import tempfile
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import BinaryIO
+from urllib.parse import urlsplit
 
+from .archive import Archive, ArchiveError, archive_root_from_env
 from .merger import MergeError, build_plan, parse_paper_numbers, write_merged
+from .routes import handle as handle_route
+from .routes import handle_get, versions_html
 from .tiff import TIFFError, scan_tiff
 
 _SOCKET_READ = 64 * 1024
 _TEXT_FIELD_CAP = 2 * 1024 * 1024
-_KNOWN_FIELDS = frozenset(
-    {"front_file", "back_file", "front_numbers", "back_numbers"}
-)
-_FILE_FIELDS = frozenset({"front_file", "back_file"})
+_MERGE_FIELDS = frozenset({"front_file", "back_file", "front_numbers", "back_numbers"})
+_MERGE_FILE_FIELDS = frozenset({"front_file", "back_file"})
+_ARCHIVE_FIELDS = frozenset({"side", "numbers", "tiff_file"})
+_ARCHIVE_FILE_FIELDS = frozenset({"tiff_file"})
 
 _FORM_HTML = """<!doctype html>
 <html lang="zh-CN">
@@ -49,6 +53,7 @@ _FORM_HTML = """<!doctype html>
 </style>
 </head>
 <body>
+<nav><a href="/">合卷</a> · <a href="/archive">收卷工作台</a> · <a href="/versions">版本</a></nav>
 <h1>档案正反卷 TIFF 合卷</h1>
 <p>一册档案正反面分两次扫描：正面卷与背面卷分别上传，并逐页填写纸号。
 系统按<strong>正面卷的纸序</strong>合卷，每张纸先正面、后背面。</p>
@@ -72,6 +77,8 @@ _FORM_HTML = """<!doctype html>
 <p class="note">校验不通过（单卷重号、缺面、纸号数量与页数不符、页目录成环、
 条带越界等）时，页面会说明原因且不会产生成品。合卷只搬运条带原始字节，
 不做重编码：各页像素与条带字节和源页完全一致。</p>
+<p class="note">厚册分批送扫、废面单面补扫请使用
+<a href="/archive">持久收卷工作台</a>：逐批收卷、封存定版与在线回收。</p>
 </body>
 </html>
 """
@@ -215,6 +222,9 @@ def _parse_multipart(
     content_length: int | None,
     max_bytes: int,
     dest_dir: str,
+    *,
+    known_fields: frozenset[str] = _MERGE_FIELDS,
+    file_fields: frozenset[str] = _MERGE_FILE_FIELDS,
 ) -> dict[str, dict[str, object]]:
     if not content_type.startswith("multipart/form-data"):
         raise UploadError("请求必须是 multipart/form-data 表单")
@@ -240,7 +250,7 @@ def _parse_multipart(
     reader.read_until(first_mark)
     suffix = reader.read_exact(2)
     if suffix == b"--":  # 空表单
-        raise UploadError("表单为空：请选择两个 TIFF 并填写纸号")
+        raise UploadError("表单为空：请选择文件并填写必要字段")
     if suffix != b"\r\n":
         raise UploadError("multipart 首边界后缺少 CRLF")
 
@@ -255,17 +265,17 @@ def _parse_multipart(
         name = cd_params.get("name")
         if not name:
             raise UploadError("表单部件缺少 name")
-        if name not in _KNOWN_FIELDS:
+        if name not in known_fields:
             raise UploadError(f"未知表单字段：{name}")
         if name in parts:
             raise UploadError(f"表单字段 {name} 重复出现")
         filename = cd_params.get("filename")
 
-        if name in _FILE_FIELDS:
+        if name in file_fields:
             if filename is None:
                 raise UploadError(f"字段 {name} 必须是文件部件")
-            safe_name = "front.tif" if name == "front_file" else "back.tif"
-            path = os.path.join(dest_dir, safe_name)
+            safe_name = os.path.basename(filename) or "upload.tif"
+            path = os.path.join(dest_dir, name + "-" + safe_name)
             with open(path, "wb") as sink:
                 reader.read_until(body_delim, sink=sink)
             if os.path.getsize(path) == 0:
@@ -289,8 +299,19 @@ def _parse_multipart(
     return parts
 
 
+class _SocketWriter:
+    """把 wfile 包成可写对象；导出按已知布局顺序写出、无需回退 seek。"""
+
+    def __init__(self, wfile: BinaryIO):
+        self._wfile = wfile
+
+    def write(self, data: bytes) -> int:
+        self._wfile.write(data)
+        return len(data)
+
+
 class MergeHandler(BaseHTTPRequestHandler):
-    server_version = "TiffMerge/1.0"
+    server_version = "TiffMerge/2.0"
 
     def log_message(self, fmt: str, *args: object) -> None:  # 简洁日志
         self.server.debug and print(f"[{self.log_date_time_string()}] {fmt % args}")
@@ -303,33 +324,171 @@ class MergeHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(payload)
 
+    # 路由模块使用的公开别名
+    def send_html(self, status: int, body: str) -> None:
+        self._send_html(status, body)
+
+    def send_error_page(self, status: int, reason: str) -> None:
+        self._safe_error_page(status, reason)
+
     def _send_error_page(self, status: int, reason: str) -> None:
         text = html.escape(reason)
         body = (
             "<!doctype html><html lang=\"zh-CN\"><meta charset=\"utf-8\">"
-            "<title>合卷失败</title>"
+            "<title>操作未生效</title>"
             "<body style=\"max-width:760px;margin:2rem auto;font-family:sans-serif\">"
-            f"<h2>未生成成品</h2><div class=\"err\">{text}</div>"
-            "<p><a href=\"/\">返回重新上传</a></p></body>"
+            f"<h2>请求未生效</h2><div style=\"border:1px solid #b00;"
+            f"background:#fdecea;padding:.8rem 1rem;white-space:pre-wrap\">{text}</div>"
+            "<p><a href=\"/\">合卷</a> · <a href=\"/archive\">收卷工作台</a></p>"
+            "</body>"
         )
         self._send_html(status, body)
 
     def do_GET(self) -> None:  # noqa: N802 (stdlib 命名)
-        if self.path in ("/", "/index.html"):
-            self._send_html(HTTPStatus.OK, _FORM_HTML)
-        elif self.path == "/healthz":
+        path = urlsplit(self.path).path
+        query = urlsplit(self.path).query
+        try:
+            if path in ("/", "/index.html"):
+                self._send_html(HTTPStatus.OK, _FORM_HTML)
+            elif path == "/healthz":
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"ok")
+            elif path == "/archive":
+                from .routes import handle as _handle_route
+
+                _handle_route(self, "/archive/state", {})
+            elif path == "/versions":
+                self._send_html(HTTPStatus.OK, versions_html(self.server.archive))
+            elif path == "/versions/download":
+                self._download_version(query)
+            elif handle_get(self, path, self._query_dict(query)):
+                pass
+            else:
+                self._send_error_page(HTTPStatus.NOT_FOUND, "页面不存在")
+        except ArchiveError as exc:
+            self._safe_error_page(HTTPStatus.BAD_REQUEST, str(exc))
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
+
+    @staticmethod
+    def _query_dict(query: str) -> dict[str, list[str]]:
+        from urllib.parse import parse_qs
+
+        return parse_qs(query)
+
+    def _download_version(self, query: str) -> None:
+        from urllib.parse import parse_qs
+
+        params = parse_qs(query)
+        version = (params.get("version") or [""])[0]
+        if not version:
+            raise ArchiveError("下载必须指定 version")
+        archive = self.server.archive
+        manifest = archive.load_version(version)
+        # 下载开始即固定版本引用，回收不会删掉在途需要的数据
+        archive.pin_version(manifest)
+        try:
             self.send_response(HTTPStatus.OK)
-            self.send_header("Content-Type", "text/plain; charset=utf-8")
-            self.send_header("Content-Length", "2")
+            self.send_header("Content-Type", "image/tiff")
+            self.send_header("Content-Length", str(manifest["total_size"]))
+            self.send_header(
+                "Content-Disposition",
+                f'attachment; filename="{version}.tif"',
+            )
             self.end_headers()
-            self.wfile.write(b"ok")
-        else:
-            self._send_error_page(HTTPStatus.NOT_FOUND, "页面不存在")
+            out = _SocketWriter(self.wfile)
+            try:
+                archive.export_version(manifest, out)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                self.close_connection = True
+        finally:
+            archive.unpin_version(manifest)
 
     def do_POST(self) -> None:  # noqa: N802
-        if self.path != "/merge":
-            self._send_error_page(HTTPStatus.NOT_FOUND, "接口不存在")
+        path = urlsplit(self.path).path
+        if path == "/merge":
+            self._do_merge()
             return
+        if path in (
+            "/archive/batch",
+            "/archive/seal",
+            "/archive/recycle",
+            "/versions/invalidate",
+        ):
+            self._do_archive(path)
+            return
+        self._send_error_page(HTTPStatus.NOT_FOUND, "接口不存在")
+
+    def _do_archive(self, path: str) -> None:
+        if self.headers.get("Transfer-Encoding", "").lower() == "chunked":
+            self._send_error_page(
+                HTTPStatus.LENGTH_REQUIRED,
+                "服务只接受带 Content-Length 的表单上传，请直接使用网页表单提交",
+            )
+            return
+        work_dir = tempfile.mkdtemp(prefix="tiffarchive_")
+        try:
+            if path == "/archive/batch":
+                parts = _parse_multipart(
+                    self.rfile,
+                    self.headers.get("Content-Type", ""),
+                    self.headers.get("Content-Length"),
+                    self.server.max_upload_bytes,
+                    work_dir,
+                    known_fields=_ARCHIVE_FIELDS,
+                    file_fields=_ARCHIVE_FILE_FIELDS,
+                )
+                fields = {
+                    "side": parts.get("side", {}).get("text", ""),
+                    "numbers": parts.get("numbers", {}).get("text", ""),
+                }
+                fields["tiff_file"] = parts.get("tiff_file", {"path": None})
+                handle_route(self, "/archive/batch", fields)
+            else:
+                # 表单字段在 POST 时走 urlencoded，避免无文件上传开 multipart
+                ctype = self.headers.get("Content-Type", "")
+                length = int(self.headers.get("Content-Length") or 0)
+                if length == 0 or ctype.startswith(
+                    "application/x-www-form-urlencoded"
+                ):
+                    if length > _TEXT_FIELD_CAP:
+                        raise UploadError("表单体积超过 2 MiB 上限")
+                    raw = self.rfile.read(length) if length else b""
+                    from urllib.parse import parse_qs
+
+                    fields = {
+                        k: (v[0] if v else "")
+                        for k, v in parse_qs(raw.decode("utf-8")).items()
+                    }
+                else:
+                    parts = _parse_multipart(
+                        self.rfile,
+                        ctype,
+                        self.headers.get("Content-Length"),
+                        self.server.max_upload_bytes,
+                        work_dir,
+                    )
+                    fields = {
+                        k: v.get("text", "") for k, v in parts.items()
+                    }
+                handle_route(self, path, fields)
+        except (UploadError, TIFFError, MergeError, ArchiveError) as exc:
+            status = getattr(exc, "status", HTTPStatus.BAD_REQUEST)
+            self._safe_error_page(status, str(exc))
+        except (UnicodeDecodeError, ValueError) as exc:
+            self._safe_error_page(HTTPStatus.BAD_REQUEST, f"输入无法解析：{exc}")
+        except OSError as exc:
+            self._safe_error_page(
+                HTTPStatus.INTERNAL_SERVER_ERROR, f"服务器读写失败：{exc}"
+            )
+            self.close_connection = True
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+    def _do_merge(self) -> None:
         if self.headers.get("Transfer-Encoding", "").lower() == "chunked":
             self._send_error_page(
                 HTTPStatus.LENGTH_REQUIRED,
@@ -348,7 +507,7 @@ class MergeHandler(BaseHTTPRequestHandler):
                 max_bytes,
                 work_dir,
             )
-            missing = _KNOWN_FIELDS - parts.keys()
+            missing = _MERGE_FIELDS - parts.keys()
             if missing:
                 raise UploadError("缺少表单字段：" + ", ".join(sorted(missing)))
 
@@ -408,11 +567,19 @@ class MergeHandler(BaseHTTPRequestHandler):
             self.close_connection = True
 
 
-def create_server(host: str, port: int, max_upload_mib: int, debug: bool = False) -> ThreadingHTTPServer:
+def create_server(
+    host: str,
+    port: int,
+    max_upload_mib: int,
+    debug: bool = False,
+    archive_dir: str | None = None,
+) -> ThreadingHTTPServer:
     server = ThreadingHTTPServer((host, port), MergeHandler)
     server.daemon_threads = True
     server.max_upload_bytes = max_upload_mib * 1024 * 1024
     server.debug = debug
+    server.archive = Archive(archive_dir or archive_root_from_env())
+    server.current_staging_dir = None
     return server
 
 
@@ -422,7 +589,10 @@ def main() -> None:
     max_upload_mib = int(os.environ.get("MAX_UPLOAD_MIB", "384"))
     debug = os.environ.get("DEBUG", "") == "1"
     httpd = create_server(host, port, max_upload_mib, debug)
-    print(f"TIFF 合卷服务监听 http://{host}:{port}（上传上限 {max_upload_mib} MiB）")
+    print(
+        f"TIFF 合卷服务监听 http://{host}:{port}"
+        f"（上传上限 {max_upload_mib} MiB，档案目录 {httpd.archive.root}）"
+    )
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

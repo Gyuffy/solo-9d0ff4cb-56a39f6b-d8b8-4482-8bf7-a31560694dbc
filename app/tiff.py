@@ -118,7 +118,7 @@ def scan_tiff(fp: BinaryIO, file_size: int) -> list[PageInfo]:
     if first_ifd == 0:
         raise TIFFError("首个 IFD 偏移为 0，文件中没有任何页面")
     if first_ifd >= file_size:
-        raise TIFFError("首个 IFD 偏移超出文件范围")
+        raise TIFFError("首个 IFD 偏移超出文件范围，文件可能被截断")
 
     pages: list[PageInfo] = []
     seen_offsets: set[int] = set()
@@ -129,7 +129,7 @@ def scan_tiff(fp: BinaryIO, file_size: int) -> list[PageInfo]:
             raise TIFFError(f"页目录（IFD）成环：偏移 {ifd_offset} 被重复指向")
         seen_offsets.add(ifd_offset)
         if ifd_offset + 2 > file_size:
-            raise TIFFError(f"IFD 偏移 {ifd_offset} 超出文件范围")
+            raise TIFFError(f"IFD 偏移 {ifd_offset} 超出文件范围，文件可能被截断")
         fp.seek(ifd_offset)
         entry_count = _u16(endian, _read_exact(fp, 2, "IFD 条目数"))
         if entry_count == 0:
