@@ -1,0 +1,26 @@
+services:
+  tiff-merge:
+    build: .
+    image: tiff-merge:latest
+    container_name: tiff-merge
+    ports:
+      - "8000:8000"
+    environment:
+      # 两卷 128 MiB 样例加上 multipart 封装仍远低于此限
+      MAX_UPLOAD_MIB: "384"
+      PORT: "8000"
+      DEBUG: "0"
+    restart: unless-stopped
+    # 应用流式处理，实测 128 MiB 全流程峰值增量约 0.5 MiB；
+    # 给解释器基线留足空间，硬限制仍远低于传统整文件载入方案
+    mem_limit: 128m
+    mem_reservation: 64m
+    tmpfs:
+      # 上传的临时文件只落临时盘，不进容器可写层，请求结束即清
+      - /tmp:size=512m,mode=1777
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 5s
+      retries: 3

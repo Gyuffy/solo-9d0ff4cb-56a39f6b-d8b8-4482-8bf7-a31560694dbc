@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.git/
+tests/
+tools/
+samples/
+*.tif
+*.tiff
+.DS_Store
+README.md
